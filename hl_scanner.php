@@ -178,7 +178,7 @@ function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string
     if ($ema20_1h > $ema50_1h && $lastClose > $ema20_1h) {
         $longScore += 25; $factors[] = '✅ 1H Bullish (Price > EMA20 > EMA50)';
     } elseif ($ema20_1h < $ema50_1h && $lastClose < $ema20_1h) {
-        $shortScore += 25; $factors[] = '🔴 1H Bearish (Price < EMA20 < EMA50)';
+        $shortScore += 25; $factors[] = '🔴 1H Bearish (Price &lt; EMA20 &lt; EMA50)';
     } else {
         $factors[] = '⚪ 1H Mixed/Pullback';
     }
