@@ -261,3 +261,6 @@ foreach ($WATCHLIST as $coin) {
     usleep(250000);
 }
 echo "Scan complete. Alerts sent: {$alertsSent}\n";
+if ($alertsSent === 0) {
+    sendTelegram($BOT_TOKEN, $CHAT_ID, "ℹ️ <b>Scan Complete</b>\nNo coins hit Score ≥ {$MIN_SCORE} right now. Next scan in ~15 min.");
+}
