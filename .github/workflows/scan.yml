@@ -16,4 +16,5 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
+          NEWSDATA_KEY: ${{ secrets.NEWSDATA_KEY }}
         run: php hl_scanner.php
