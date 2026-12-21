@@ -8,7 +8,12 @@ $BOT_TOKEN = getenv('BOT_TOKEN') ?: '';
 $CHAT_ID   = getenv('CHAT_ID') ?: '';
 $MIN_SCORE = 65; // Minimum confluence score (0-100) to send an alert
 
-$WATCHLIST = ['DOGE', 'ENA', 'ADA', 'ARB', 'XLM', 'ALGO', 'kPEPE', 'kBONK', 'WIF', 'SEI', 'POL', 'OP', 'STRK', 'TRX', 'HBAR'];
+$WATCHLIST = [
+    'DOGE', 'ENA', 'ADA', 'ARB', 'XLM', 'ALGO', 'kPEPE', 'kBONK', 'WIF', 'SEI',
+    'POL', 'OP', 'STRK', 'TRX', 'HBAR', 'ONDO', 'PYTH', 'IMX', 'AERO', 'JUP',
+    'FARTCOIN', 'kSHIB', 'XRP', 'CRV', 'ZK'
+];
+
 
 $ACCOUNT_USDC = 29979;
 $RISK_PCT     = 0.015; // 1.5% risk per trade suggestion
