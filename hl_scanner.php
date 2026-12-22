@@ -85,14 +85,21 @@ function checkCoinSafety(string $coin, array $metaCtx, string $newsKey = ''): ar
             $data = json_decode($res, true);
             $redFlags = ['lawsuit', 'sec ', 'court', 'delist', 'hack', 'exploit', 'bankrupt', 'subpoena', 'fraud', 'investigation', 'insolvent', 'arrest'];
             foreach (($data['results'] ?? []) as $item) {
-                $titleRaw = $item['title'] ?? '';
-                $title    = strtolower($titleRaw);
-                foreach ($redFlags as $word) {
-                    if (str_contains($title, $word)) {
-                        return ['safe' => false, 'reason' => 'News alert: ' . htmlspecialchars($titleRaw, ENT_QUOTES | ENT_HTML5)];
-                    }
-                }
-            }
+    $titleRaw = $item['title'] ?? '';
+    $title    = strtolower($titleRaw);
+
+    // Ignore rival exchange (dYdX) wind-down news
+    if (str_contains($title, 'dydx')) {
+        continue;
+    }
+
+    foreach ($redFlags as $word) {
+        if (str_contains($title, $word)) {
+            return ['safe' => false, 'reason' => 'News alert: ' . htmlspecialchars($titleRaw, ENT_QUOTES | ENT_HTML5)];
+        }
+    }
+}
+
         }
     }
 
