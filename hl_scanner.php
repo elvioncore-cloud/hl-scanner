@@ -1,23 +1,22 @@
 <?php
 /**
- * Hyperliquid Pro Technical, OI & Auto-Safety Scanner v3
- * - 28-coin clean watchlist (ONDO, FARTCOIN, XPL removed)
+ * Hyperliquid Pro Technical, OI & Auto-Safety Scanner v4
+ * - 18-coin bulletproof core watchlist (10x+ Hyperliquid majors + ZEC + PAXG)
  * - Closed-candle 15m anti-falling-knife filter + BTC macro filter
- * - Built-in 24h shock guard + optional NewsData.io headline scanner
- * - Exact Qty sizing at ~1.0x effective leverage ($26,000 target notional)
+ * - Built-in 24h shock guard + NewsData.io headline scanner (ignores dYdX-only news)
+ * - Exact decimal Qty sizing at ~1.0x effective leverage ($26,000 target notional)
  */
 
-$BOT_TOKEN   = getenv('BOT_TOKEN') ?: '';
-$CHAT_ID     = getenv('CHAT_ID') ?: '';
+$BOT_TOKEN    = getenv('BOT_TOKEN') ?: '';
+$CHAT_ID      = getenv('CHAT_ID') ?: '';
 $NEWSDATA_KEY = getenv('NEWSDATA_KEY') ?: ''; // Optional: free key from newsdata.io
-$MIN_SCORE   = 75; // High-accuracy threshold
+$MIN_SCORE    = 65; // Tuned for 18 liquid majors
 
 $WATCHLIST = [
     'BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'ZEC',
     'SUI', 'AVAX', 'NEAR', 'ADA', 'BNB',
     'LINK', 'AAVE', 'UNI', 'LTC', 'DOGE', 'TRX', 'PAXG'
 ];
-
 
 $TARGET_NOTIONAL_USD = 26000;
 
@@ -61,7 +60,7 @@ function sendTelegram(string $token, string $chatId, string $html): void {
 }
 
 function checkCoinSafety(string $coin, array $metaCtx, string $newsKey = ''): array {
-    // 1. Built-in 24h price-shock check (blocks ONDO-style sudden dumps/pumps)
+    // 1. Built-in 24h price-shock check (blocks sudden news-driven dumps/pumps)
     $markPx = (float)($metaCtx['markPx'] ?? 0);
     $prevPx = (float)($metaCtx['prevDayPx'] ?? $markPx);
     if ($prevPx > 0) {
@@ -73,7 +72,7 @@ function checkCoinSafety(string $coin, array $metaCtx, string $newsKey = ''): ar
 
     // 2. Optional live news headline check via NewsData.io
     if ($newsKey !== '') {
-        $cleanCoin = ltrim($coin, 'k'); // kPEPE -> PEPE, kBONK -> BONK
+        $cleanCoin = ltrim($coin, 'k');
         $url = 'https://newsdata.io/api/1/crypto?apikey=' . urlencode($newsKey)
              . '&q=' . urlencode($cleanCoin) . '&language=en';
         $ch = curl_init($url);
@@ -85,21 +84,20 @@ function checkCoinSafety(string $coin, array $metaCtx, string $newsKey = ''): ar
             $data = json_decode($res, true);
             $redFlags = ['lawsuit', 'sec ', 'court', 'delist', 'hack', 'exploit', 'bankrupt', 'subpoena', 'fraud', 'investigation', 'insolvent', 'arrest'];
             foreach (($data['results'] ?? []) as $item) {
-    $titleRaw = $item['title'] ?? '';
-    $title    = strtolower($titleRaw);
+                $titleRaw = $item['title'] ?? '';
+                $title    = strtolower($titleRaw);
 
-    // Ignore rival exchange (dYdX) wind-down news
-    if (str_contains($title, 'dydx')) {
-        continue;
-    }
+                // Ignore rival exchange (dYdX) wind-down news
+                if (str_contains($title, 'dydx')) {
+                    continue;
+                }
 
-    foreach ($redFlags as $word) {
-        if (str_contains($title, $word)) {
-            return ['safe' => false, 'reason' => 'News alert: ' . htmlspecialchars($titleRaw, ENT_QUOTES | ENT_HTML5)];
-        }
-    }
-}
-
+                foreach ($redFlags as $word) {
+                    if (str_contains($title, $word)) {
+                        return ['safe' => false, 'reason' => 'News alert: ' . htmlspecialchars($titleRaw, ENT_QUOTES | ENT_HTML5)];
+                    }
+                }
+            }
         }
     }
 
@@ -222,7 +220,7 @@ function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string
 
     $longScore = 0; $shortScore = 0; $factors = [];
 
-    // 1. 1H Trend (HTML-safe wording, no raw < signs)
+    // 1. 1H Trend
     if ($ema20_1h > $ema50_1h && $lastClose > $ema20_1h) {
         $longScore += 25; $factors[] = '✅ 1H Bullish (Price above EMA20 above EMA50)';
     } elseif ($ema20_1h < $ema50_1h && $lastClose < $ema20_1h) {
@@ -277,9 +275,18 @@ function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string
 
     $isLong = str_contains($signal, 'LONG');
     $entry  = $isLong ? $bestBid : $bestAsk;
-    $qty    = $entry > 0 ? floor($targetNotional / $entry) : 0;
-    $tp1    = $isLong ? $entry * 1.021 : $entry * 0.979;
-    $sl     = $isLong ? $entry - max($atr15 * 2.5, $entry * 0.025) : $entry + max($atr15 * 2.5, $entry * 0.025);
+
+    // Smart decimal sizing (fixes Qty: 0 on BTC, ETH, PAXG, etc.)
+    if ($entry >= 1000) {
+        $qty = round($targetNotional / $entry, 4);
+    } elseif ($entry >= 10) {
+        $qty = round($targetNotional / $entry, 2);
+    } else {
+        $qty = floor($targetNotional / $entry);
+    }
+
+    $tp1 = $isLong ? $entry * 1.021 : $entry * 0.979;
+    $sl  = $isLong ? $entry - max($atr15 * 2.5, $entry * 0.025) : $entry + max($atr15 * 2.5, $entry * 0.025);
 
     return compact('coin', 'signal', 'score', 'longScore', 'shortScore', 'markPx', 'oiUsd', 'dayVol', 'funding', 'basisPct', 'spreadPct', 'entry', 'qty', 'tp1', 'sl', 'targetNotional', 'btcBias', 'factors');
 }
@@ -288,7 +295,10 @@ function formatAlert(array $r): string {
     $emoji  = str_contains($r['signal'], 'LONG') ? '🟢' : '🔴';
     $oiM    = number_format($r['oiUsd'] / 1e6, 2);
     $volM   = number_format($r['dayVol'] / 1e6, 2);
-    $qtyFmt = number_format($r['qty'], 0);
+    $qtyFmt = ($r['qty'] < 10)
+        ? rtrim(rtrim(number_format($r['qty'], 4, '.', ''), '0'), '.')
+        : (($r['qty'] < 1000) ? number_format($r['qty'], 2, '.', '') : number_format($r['qty'], 0));
+
     $msg  = "{$emoji} <b>{$r['coin']}-USDC — {$r['signal']}</b> (Score: {$r['score']}/100)\n";
     $msg .= "BTC 15m: <b>{$r['btcBias']}</b> | Long: {$r['longScore']} | Short: {$r['shortScore']}\n\n";
     $msg .= "• Mark: <code>$" . fmtPrice($r['markPx']) . "</code> (Basis: " . sprintf('%+.3f%%', $r['basisPct']) . ")\n";
@@ -322,7 +332,7 @@ $alertsSent = 0;
 foreach ($WATCHLIST as $coin) {
     if (!isset($ctxMap[$coin])) continue;
     $analysis = analyzeCoin($coin, $ctxMap[$coin], $TARGET_NOTIONAL_USD, $btcBias, $MIN_SCORE, $nowMs);
-    if (!$analysis || $analysis['dayVol'] < 1000000 || $analysis['spreadPct'] > 0.05) continue;
+    if (!$analysis || $analysis['dayVol'] < 500000 || $analysis['spreadPct'] > 0.08) continue;
 
     echo "{$coin}: {$analysis['signal']} (L:{$analysis['longScore']} S:{$analysis['shortScore']})\n";
     if ($analysis['signal'] !== 'WAIT' && $analysis['score'] >= $MIN_SCORE) {
