@@ -13,11 +13,11 @@ $NEWSDATA_KEY = getenv('NEWSDATA_KEY') ?: ''; // Optional: free key from newsdat
 $MIN_SCORE   = 75; // High-accuracy threshold
 
 $WATCHLIST = [
-    'BTC', 'ETH', 'SOL', 'HYPE', 'LTC',
-    'DOGE', 'ENA', 'ADA', 'ARB', 'XLM', 'ALGO', 'kPEPE', 'kBONK', 'WIF', 'SEI',
-    'POL', 'OP', 'STRK', 'TRX', 'HBAR', 'PYTH', 'IMX', 'AERO', 'JUP',
-    'kSHIB', 'XRP', 'CRV', 'ZK'
+    'BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'ZEC',
+    'SUI', 'AVAX', 'NEAR', 'ADA', 'BNB',
+    'LINK', 'AAVE', 'UNI', 'LTC', 'DOGE', 'TRX', 'PAXG'
 ];
+
 
 $TARGET_NOTIONAL_USD = 26000;
 
