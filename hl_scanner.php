@@ -1,16 +1,15 @@
 <?php
 /**
- * Hyperliquid Pro Technical, OI & Auto-Safety Scanner v4
+ * Hyperliquid Pro Technical, OI & On-Chain Safety Scanner v5
  * - 18-coin bulletproof core watchlist (10x+ Hyperliquid majors + ZEC + PAXG)
  * - Closed-candle 15m anti-falling-knife filter + BTC macro filter
- * - Built-in 24h shock guard + NewsData.io headline scanner (ignores dYdX-only news)
+ * - Pure on-chain unusual-activity guard (no external news false alarms)
  * - Exact decimal Qty sizing at ~1.0x effective leverage ($26,000 target notional)
  */
 
-$BOT_TOKEN    = getenv('BOT_TOKEN') ?: '';
-$CHAT_ID      = getenv('CHAT_ID') ?: '';
-$NEWSDATA_KEY = getenv('NEWSDATA_KEY') ?: ''; // Optional: free key from newsdata.io
-$MIN_SCORE    = 65; // Tuned for 18 liquid majors
+$BOT_TOKEN = getenv('BOT_TOKEN') ?: '';
+$CHAT_ID   = getenv('CHAT_ID') ?: '';
+$MIN_SCORE = 65; // Tuned for 18 liquid majors
 
 $WATCHLIST = [
     'BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'ZEC',
@@ -59,45 +58,23 @@ function sendTelegram(string $token, string $chatId, string $html): void {
     echo "TG_RES: {$res}\n";
 }
 
-function checkCoinSafety(string $coin, array $metaCtx, string $newsKey = ''): array {
-    // 1. Built-in 24h price-shock check (blocks sudden news-driven dumps/pumps)
+function checkCoinSafety(string $coin, array $metaCtx): array {
+    // 1. Built-in 24h price-shock check (blocks sudden dumps/pumps >= 12%)
     $markPx = (float)($metaCtx['markPx'] ?? 0);
     $prevPx = (float)($metaCtx['prevDayPx'] ?? $markPx);
     if ($prevPx > 0) {
         $chg24h = (($markPx - $prevPx) / $prevPx) * 100;
         if (abs($chg24h) >= 12.0) {
-            return ['safe' => false, 'reason' => sprintf('Extreme 24h move (%+.1f%%) — possible breaking news', $chg24h)];
+            return ['safe' => false, 'reason' => sprintf('Extreme 24h move (%+.1f%%) — unusual activity', $chg24h)];
         }
     }
 
-    // 2. Optional live news headline check via NewsData.io
-    if ($newsKey !== '') {
-        $cleanCoin = ltrim($coin, 'k');
-        $url = 'https://newsdata.io/api/1/crypto?apikey=' . urlencode($newsKey)
-             . '&q=' . urlencode($cleanCoin) . '&language=en';
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 10]);
-        $res = curl_exec($ch);
-        curl_close($ch);
-
-        if ($res) {
-            $data = json_decode($res, true);
-            $redFlags = ['lawsuit', 'sec ', 'court', 'delist', 'hack', 'exploit', 'bankrupt', 'subpoena', 'fraud', 'investigation', 'insolvent', 'arrest'];
-            foreach (($data['results'] ?? []) as $item) {
-                $titleRaw = $item['title'] ?? '';
-                $title    = strtolower($titleRaw);
-
-                // Ignore rival exchange (dYdX) wind-down news
-                if (str_contains($title, 'dydx')) {
-                    continue;
-                }
-
-                foreach ($redFlags as $word) {
-                    if (str_contains($title, $word)) {
-                        return ['safe' => false, 'reason' => 'News alert: ' . htmlspecialchars($titleRaw, ENT_QUOTES | ENT_HTML5)];
-                    }
-                }
-            }
+    // 2. Basis anomaly check (Mark vs Oracle diverging >= 0.5% = liquidity/event stress)
+    $oraclePx = (float)($metaCtx['oraclePx'] ?? $markPx);
+    if ($oraclePx > 0) {
+        $basisPct = abs((($markPx - $oraclePx) / $oraclePx) * 100);
+        if ($basisPct >= 0.5) {
+            return ['safe' => false, 'reason' => sprintf('Abnormal Mark/Oracle gap (%.2f%%) — do not trade', $basisPct)];
         }
     }
 
@@ -336,7 +313,7 @@ foreach ($WATCHLIST as $coin) {
 
     echo "{$coin}: {$analysis['signal']} (L:{$analysis['longScore']} S:{$analysis['shortScore']})\n";
     if ($analysis['signal'] !== 'WAIT' && $analysis['score'] >= $MIN_SCORE) {
-        $safety = checkCoinSafety($coin, $ctxMap[$coin], $NEWSDATA_KEY);
+        $safety = checkCoinSafety($coin, $ctxMap[$coin]);
         if (!$safety['safe']) {
             echo "{$coin} BLOCKED: {$safety['reason']}\n";
             sendTelegram($BOT_TOKEN, $CHAT_ID, "⚠️ <b>{$coin}-USDC BLOCKED</b>\n{$safety['reason']}");
