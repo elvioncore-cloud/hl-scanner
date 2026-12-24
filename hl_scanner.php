@@ -1,9 +1,9 @@
 <?php
 /**
- * Hyperliquid Pro Technical, OI & On-Chain Safety Scanner v6 (Strict A+ Filter)
+ * Hyperliquid Pro Technical, OI Delta, RVOL & On-Chain Safety Scanner v7
  * - 18-coin bulletproof core watchlist (10x+ Hyperliquid majors + ZEC + PAXG)
- * - Strict BTC 15m alignment (no MIXED trades) + closed 15m candle filter
- * - Requires MACD agreement & blocks overbought/oversold chasing (RSI 35-65)
+ * - Strict BTC 15m alignment + closed 15m candle + MACD/RSI lock
+ * - Relative Volume (RVOL >= 1.1x), 24h High/Low proximity guard & OI Delta
  * - Pure on-chain unusual-activity guard (no external news false alarms)
  * - Exact decimal Qty sizing at ~1.0x effective leverage ($26,000 target notional)
  */
@@ -11,6 +11,7 @@
 $BOT_TOKEN = getenv('BOT_TOKEN') ?: '';
 $CHAT_ID   = getenv('CHAT_ID') ?: '';
 $MIN_SCORE = 75; // Strict A+ threshold
+$OI_FILE   = __DIR__ . '/oi_state.json';
 
 $WATCHLIST = [
     'BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'ZEC',
@@ -146,7 +147,7 @@ function getBtcBias(int $nowMs): string {
     return 'MIXED';
 }
 
-function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string $btcBias, int $minScore, int $nowMs): ?array {
+function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string $btcBias, int $minScore, int $nowMs, ?float $prevOiUsd): ?array {
     $c15  = hlPost(['type' => 'candleSnapshot', 'req' => ['coin' => $coin, 'interval' => '15m', 'startTime' => $nowMs - 3 * 86400 * 1000, 'endTime' => $nowMs]]);
     $c1h  = hlPost(['type' => 'candleSnapshot', 'req' => ['coin' => $coin, 'interval' => '1h', 'startTime' => $nowMs - 10 * 86400 * 1000, 'endTime' => $nowMs]]);
     $book = hlPost(['type' => 'l2Book', 'coin' => $coin]);
@@ -156,12 +157,26 @@ function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string
     // Use last CLOSED 15m candle to prevent mid-candle fakeouts
     $closed15   = array_slice($c15, 0, -1);
     $closes15   = array_map(fn($x) => (float)$x['c'], $closed15);
+    $vols15     = array_map(fn($x) => (float)($x['v'] ?? 0), $closed15);
     $closes1h   = array_map(fn($x) => (float)$x['c'], $c1h);
 
     $lastCandle = $closed15[count($closed15) - 1];
     $lastOpen   = (float)$lastCandle['o'];
     $lastClose  = (float)$lastCandle['c'];
+    $lastVol    = (float)($lastCandle['v'] ?? 0);
     $isGreen    = $lastClose >= $lastOpen;
+
+    // Relative Volume (RVOL) vs previous 20 closed 15m candles
+    $prev20Vols = array_slice($vols15, -21, 20);
+    $avgVol20   = count($prev20Vols) ? array_sum($prev20Vols) / count($prev20Vols) : 0.0;
+    $rvol       = $avgVol20 > 0 ? $lastVol / $avgVol20 : 1.0;
+
+    // 24h High / Low proximity guard (last 96 closed 15m candles = 24h)
+    $last96   = array_slice($closed15, -96);
+    $high24h  = max(array_map(fn($x) => (float)$x['h'], $last96));
+    $low24h   = min(array_map(fn($x) => (float)$x['l'], $last96));
+    $nearHigh = $high24h > 0 && (($high24h - $lastClose) / $high24h) <= 0.004; // within 0.4%
+    $nearLow  = $low24h > 0 && (($lastClose - $low24h) / $low24h) <= 0.004;    // within 0.4%
 
     $ema20_15 = lastVal(calcEMA($closes15, 20));
     $ema50_15 = lastVal(calcEMA($closes15, 50));
@@ -196,52 +211,82 @@ function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string
     $funding  = (float)($metaCtx['funding'] ?? 0) * 100;
     $basisPct = $oraclePx > 0 ? (($markPx - $oraclePx) / $oraclePx) * 100 : 0.0;
 
+    // 15m OI Delta %
+    $oiDeltaPct = ($prevOiUsd !== null && $prevOiUsd > 0)
+        ? (($oiUsd - $prevOiUsd) / $prevOiUsd) * 100
+        : null;
+
     $longScore = 0; $shortScore = 0; $factors = [];
 
     // 1. 1H Trend
     if ($ema20_1h > $ema50_1h && $lastClose > $ema20_1h) {
-        $longScore += 25; $factors[] = '✅ 1H Bullish (Price above EMA20 above EMA50)';
+        $longScore += 20; $factors[] = '✅ 1H Bullish (Price above EMA20 above EMA50)';
     } elseif ($ema20_1h < $ema50_1h && $lastClose < $ema20_1h) {
-        $shortScore += 25; $factors[] = '🔴 1H Bearish (Price below EMA20 below EMA50)';
+        $shortScore += 20; $factors[] = '🔴 1H Bearish (Price below EMA20 below EMA50)';
     } else {
         $factors[] = '⚪ 1H Mixed/Pullback';
     }
 
     // 2. Closed 15m Structure (Anti-falling-knife check)
     if ($lastClose > $ema20_15 && $ema20_15 > $ema50_15 && $isGreen) {
-        $longScore += 25; $factors[] = '✅ 15m Closed Green &amp; Above EMA20';
+        $longScore += 20; $factors[] = '✅ 15m Closed Green &amp; Above EMA20';
     } elseif ($lastClose < $ema20_15 && $ema20_15 < $ema50_15 && !$isGreen) {
-        $shortScore += 25; $factors[] = '🔴 15m Closed Red &amp; Below EMA20';
+        $shortScore += 20; $factors[] = '🔴 15m Closed Red &amp; Below EMA20';
     } else {
         $factors[] = '⚠️ 15m Candle/EMA Not Aligned';
     }
 
     // 3. Momentum
     if ($rsi15 >= 35 && $rsi15 <= 65 && $macdHist > 0) {
-        $longScore += 20; $factors[] = sprintf('✅ Bullish Momentum (RSI %.1f, MACD+)', $rsi15);
+        $longScore += 15; $factors[] = sprintf('✅ Bullish Momentum (RSI %.1f, MACD+)', $rsi15);
     } elseif ($rsi15 >= 35 && $rsi15 <= 68 && $macdHist < 0) {
-        $shortScore += 20; $factors[] = sprintf('🔴 Bearish Momentum (RSI %.1f, MACD-)', $rsi15);
+        $shortScore += 15; $factors[] = sprintf('🔴 Bearish Momentum (RSI %.1f, MACD-)', $rsi15);
     } else {
         $factors[] = sprintf('⚪ Neutral RSI (15m: %.1f | 1h: %.1f)', $rsi15, $rsi1h);
     }
 
-    // 4. Order Book & Funding
+    // 4. Relative Volume (RVOL)
+    if ($rvol >= 1.1) {
+        if ($isGreen) $longScore += 15; else $shortScore += 15;
+        $factors[] = sprintf('🔥 Volume Surge (%.2fx avg 15m vol)', $rvol);
+    } else {
+        $factors[] = sprintf('⚪ Low 15m Volume (%.2fx avg)', $rvol);
+    }
+
+    // 5. Open Interest Delta
+    if ($oiDeltaPct !== null) {
+        if ($oiDeltaPct >= 0.5 && $isGreen) {
+            $longScore += 10; $factors[] = sprintf('📈 Fresh Longs (OI %+.2f%%)', $oiDeltaPct);
+        } elseif ($oiDeltaPct >= 0.5 && !$isGreen) {
+            $shortScore += 10; $factors[] = sprintf('📉 Fresh Shorts (OI %+.2f%%)', $oiDeltaPct);
+        } elseif ($oiDeltaPct <= -0.5) {
+            $factors[] = sprintf('⚠️ Covering/Flush (OI %+.2f%%)', $oiDeltaPct);
+        } else {
+            $factors[] = sprintf('ℹ️ Flat OI (%+.2f%%)', $oiDeltaPct);
+        }
+    }
+
+    // 6. Order Book & Funding
     if ($obRatio >= 0.58) {
-        $longScore += 15; $factors[] = sprintf('🟢 Strong Bid Wall (%.0f%% bids)', $obRatio * 100);
+        $longScore += 10; $factors[] = sprintf('🟢 Strong Bid Wall (%.0f%% bids)', $obRatio * 100);
     } elseif ($obRatio <= 0.42) {
-        $shortScore += 15; $factors[] = sprintf('🔴 Strong Ask Wall (%.0f%% asks)', (1 - $obRatio) * 100);
+        $shortScore += 10; $factors[] = sprintf('🔴 Strong Ask Wall (%.0f%% asks)', (1 - $obRatio) * 100);
     }
     if ($funding < 0) {
-        $longScore += 15; $factors[] = sprintf('💰 Negative Funding (%.4f%%/hr)', $funding);
+        $longScore += 10; $factors[] = sprintf('💰 Negative Funding (%.4f%%/hr)', $funding);
     } elseif ($funding > 0.005) {
-        $shortScore += 15; $factors[] = sprintf('⚠️ High Funding (%.4f%%/hr)', $funding);
+        $shortScore += 10; $factors[] = sprintf('⚠️ High Funding (%.4f%%/hr)', $funding);
     } else {
         $longScore += 5; $factors[] = sprintf('ℹ️ Calm Funding (%.4f%%/hr)', $funding);
     }
 
-    // Strict A+ Filter: BTC must align, MACD must agree, and no overbought/oversold chasing
-    $canLong  = ($lastClose > $ema20_15 && $isGreen && $btcBias === 'BULLISH' && $macdHist > 0 && $rsi15 <= 65);
-    $canShort = ($lastClose < $ema20_15 && !$isGreen && $btcBias === 'BEARISH' && $macdHist < 0 && $rsi15 >= 35);
+    // 7. 24h High / Low proximity warning
+    if ($nearHigh) $factors[] = '⚠️ Near 24h High resistance (within 0.4%)';
+    if ($nearLow)  $factors[] = '⚠️ Near 24h Low support (within 0.4%)';
+
+    // Strict A+ Filter: BTC must align, MACD must agree, RVOL >= 1.1x, no chasing 24h extremes
+    $canLong  = ($lastClose > $ema20_15 && $isGreen && $btcBias === 'BULLISH' && $macdHist > 0 && $rsi15 <= 65 && $rvol >= 1.1 && !$nearHigh);
+    $canShort = ($lastClose < $ema20_15 && !$isGreen && $btcBias === 'BEARISH' && $macdHist < 0 && $rsi15 >= 35 && $rvol >= 1.1 && !$nearLow);
 
     $signal = 'WAIT';
     $score  = max($longScore, $shortScore);
@@ -254,7 +299,6 @@ function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string
     $isLong = str_contains($signal, 'LONG');
     $entry  = $isLong ? $bestBid : $bestAsk;
 
-    // Smart decimal sizing (fixes Qty: 0 on BTC, ETH, PAXG, etc.)
     if ($entry >= 1000) {
         $qty = round($targetNotional / $entry, 4);
     } elseif ($entry >= 10) {
@@ -266,12 +310,13 @@ function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string
     $tp1 = $isLong ? $entry * 1.021 : $entry * 0.979;
     $sl  = $isLong ? $entry - max($atr15 * 2.5, $entry * 0.025) : $entry + max($atr15 * 2.5, $entry * 0.025);
 
-    return compact('coin', 'signal', 'score', 'longScore', 'shortScore', 'markPx', 'oiUsd', 'dayVol', 'funding', 'basisPct', 'spreadPct', 'entry', 'qty', 'tp1', 'sl', 'targetNotional', 'btcBias', 'factors');
+    return compact('coin', 'signal', 'score', 'longScore', 'shortScore', 'markPx', 'oiUsd', 'oiDeltaPct', 'rvol', 'dayVol', 'funding', 'basisPct', 'spreadPct', 'entry', 'qty', 'tp1', 'sl', 'targetNotional', 'btcBias', 'factors');
 }
 
 function formatAlert(array $r): string {
     $emoji  = str_contains($r['signal'], 'LONG') ? '🟢' : '🔴';
     $oiM    = number_format($r['oiUsd'] / 1e6, 2);
+    $oiStr  = $r['oiDeltaPct'] !== null ? sprintf(' (%+.2f%%)', $r['oiDeltaPct']) : '';
     $volM   = number_format($r['dayVol'] / 1e6, 2);
     $qtyFmt = ($r['qty'] < 10)
         ? rtrim(rtrim(number_format($r['qty'], 4, '.', ''), '0'), '.')
@@ -280,7 +325,8 @@ function formatAlert(array $r): string {
     $msg  = "{$emoji} <b>{$r['coin']}-USDC — {$r['signal']}</b> (Score: {$r['score']}/100)\n";
     $msg .= "BTC 15m: <b>{$r['btcBias']}</b> | Long: {$r['longScore']} | Short: {$r['shortScore']}\n\n";
     $msg .= "• Mark: <code>$" . fmtPrice($r['markPx']) . "</code> (Basis: " . sprintf('%+.3f%%', $r['basisPct']) . ")\n";
-    $msg .= "• OI: <b>\${$oiM}M</b> | 24h Vol: <b>\${$volM}M</b> | Spread: " . sprintf('%.3f%%', $r['spreadPct']) . "\n";
+    $msg .= "• OI: <b>\${$oiM}M</b>{$oiStr} | RVOL: <b>" . sprintf('%.2fx', $r['rvol']) . "</b>\n";
+    $msg .= "• 24h Vol: <b>\${$volM}M</b> | Spread: " . sprintf('%.3f%%', $r['spreadPct']) . "\n";
     $msg .= "• Funding: " . sprintf('%+.4f%%/hr', $r['funding']) . "\n\n";
     $msg .= "<b>Safe ~1x Manual ALO Plan:</b>\n";
     $msg .= "• Entry: <code>$" . fmtPrice($r['entry']) . "</code>\n";
@@ -294,6 +340,9 @@ function formatAlert(array $r): string {
 $nowMs   = (int)(microtime(true) * 1000);
 $btcBias = getBtcBias($nowMs);
 echo "BTC 15m Bias: {$btcBias}\n";
+
+$prevOiState = file_exists($OI_FILE) ? (json_decode(file_get_contents($OI_FILE), true) ?: []) : [];
+$newOiState  = [];
 
 $metaAndCtx = hlPost(['type' => 'metaAndAssetCtxs']);
 if (!$metaAndCtx || !isset($metaAndCtx[0]['universe'], $metaAndCtx[1])) {
@@ -309,10 +358,15 @@ foreach ($metaAndCtx[0]['universe'] as $idx => $u) {
 $alertsSent = 0;
 foreach ($WATCHLIST as $coin) {
     if (!isset($ctxMap[$coin])) continue;
-    $analysis = analyzeCoin($coin, $ctxMap[$coin], $TARGET_NOTIONAL_USD, $btcBias, $MIN_SCORE, $nowMs);
-    if (!$analysis || $analysis['dayVol'] < 500000 || $analysis['spreadPct'] > 0.08) continue;
+    $prevOi   = isset($prevOiState[$coin]) ? (float)$prevOiState[$coin] : null;
+    $analysis = analyzeCoin($coin, $ctxMap[$coin], $TARGET_NOTIONAL_USD, $btcBias, $MIN_SCORE, $nowMs, $prevOi);
+    if (!$analysis) continue;
 
-    echo "{$coin}: {$analysis['signal']} (L:{$analysis['longScore']} S:{$analysis['shortScore']})\n";
+    $newOiState[$coin] = $analysis['oiUsd'];
+
+    if ($analysis['dayVol'] < 500000 || $analysis['spreadPct'] > 0.08) continue;
+
+    echo "{$coin}: {$analysis['signal']} (L:{$analysis['longScore']} S:{$analysis['shortScore']} RVOL:" . sprintf('%.2f', $analysis['rvol']) . ")\n";
     if ($analysis['signal'] !== 'WAIT' && $analysis['score'] >= $MIN_SCORE) {
         $safety = checkCoinSafety($coin, $ctxMap[$coin]);
         if (!$safety['safe']) {
@@ -325,6 +379,9 @@ foreach ($WATCHLIST as $coin) {
     }
     usleep(250000);
 }
+
+// Save latest OI snapshot for the next 15m run
+file_put_contents($OI_FILE, json_encode($newOiState, JSON_PRETTY_PRINT));
 
 echo "Scan complete. Alerts sent: {$alertsSent}\n";
 if ($alertsSent === 0) {
