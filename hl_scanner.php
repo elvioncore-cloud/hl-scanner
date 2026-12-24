@@ -1,15 +1,16 @@
 <?php
 /**
- * Hyperliquid Pro Technical, OI & On-Chain Safety Scanner v5
+ * Hyperliquid Pro Technical, OI & On-Chain Safety Scanner v6 (Strict A+ Filter)
  * - 18-coin bulletproof core watchlist (10x+ Hyperliquid majors + ZEC + PAXG)
- * - Closed-candle 15m anti-falling-knife filter + BTC macro filter
+ * - Strict BTC 15m alignment (no MIXED trades) + closed 15m candle filter
+ * - Requires MACD agreement & blocks overbought/oversold chasing (RSI 35-65)
  * - Pure on-chain unusual-activity guard (no external news false alarms)
  * - Exact decimal Qty sizing at ~1.0x effective leverage ($26,000 target notional)
  */
 
 $BOT_TOKEN = getenv('BOT_TOKEN') ?: '';
 $CHAT_ID   = getenv('CHAT_ID') ?: '';
-$MIN_SCORE = 65; // Tuned for 18 liquid majors
+$MIN_SCORE = 75; // Strict A+ threshold
 
 $WATCHLIST = [
     'BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'ZEC',
@@ -216,9 +217,9 @@ function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string
     }
 
     // 3. Momentum
-    if ($rsi15 >= 35 && $rsi15 <= 60 && $macdHist > 0) {
+    if ($rsi15 >= 35 && $rsi15 <= 65 && $macdHist > 0) {
         $longScore += 20; $factors[] = sprintf('✅ Bullish Momentum (RSI %.1f, MACD+)', $rsi15);
-    } elseif ($rsi15 >= 40 && $rsi15 <= 68 && $macdHist < 0) {
+    } elseif ($rsi15 >= 35 && $rsi15 <= 68 && $macdHist < 0) {
         $shortScore += 20; $factors[] = sprintf('🔴 Bearish Momentum (RSI %.1f, MACD-)', $rsi15);
     } else {
         $factors[] = sprintf('⚪ Neutral RSI (15m: %.1f | 1h: %.1f)', $rsi15, $rsi1h);
@@ -238,9 +239,9 @@ function analyzeCoin(string $coin, array $metaCtx, float $targetNotional, string
         $longScore += 5; $factors[] = sprintf('ℹ️ Calm Funding (%.4f%%/hr)', $funding);
     }
 
-    // BTC macro alignment check
-    $canLong  = ($lastClose > $ema20_15 && $isGreen && $btcBias !== 'BEARISH');
-    $canShort = ($lastClose < $ema20_15 && !$isGreen && $btcBias !== 'BULLISH');
+    // Strict A+ Filter: BTC must align, MACD must agree, and no overbought/oversold chasing
+    $canLong  = ($lastClose > $ema20_15 && $isGreen && $btcBias === 'BULLISH' && $macdHist > 0 && $rsi15 <= 65);
+    $canShort = ($lastClose < $ema20_15 && !$isGreen && $btcBias === 'BEARISH' && $macdHist < 0 && $rsi15 >= 35);
 
     $signal = 'WAIT';
     $score  = max($longScore, $shortScore);
@@ -327,5 +328,5 @@ foreach ($WATCHLIST as $coin) {
 
 echo "Scan complete. Alerts sent: {$alertsSent}\n";
 if ($alertsSent === 0) {
-    sendTelegram($BOT_TOKEN, $CHAT_ID, "ℹ️ <b>Scan Complete</b>\nBTC 15m: <b>{$btcBias}</b>\nNo clean setups hit Score ≥ {$MIN_SCORE} right now.");
+    sendTelegram($BOT_TOKEN, $CHAT_ID, "ℹ️ <b>Scan Complete</b>\nBTC 15m: <b>{$btcBias}</b>\nNo clean A+ setups hit Score ≥ {$MIN_SCORE} right now.");
 }
