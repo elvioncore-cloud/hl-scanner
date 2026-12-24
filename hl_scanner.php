@@ -1,7 +1,8 @@
 <?php
 /**
- * Hyperliquid Pro A+ Technical, OI Delta, RVOL & Structure Scanner v9
+ * Hyperliquid Pro A+ Technical, OI Delta, RVOL & Delisting Guard Scanner v10
  * - 29-coin liquid watchlist (Tier 1 Core + Tier 2 $10M+ OI alts)
+ * - Automatic isDelisted & Max-Leverage Cut early-warning alerts (risk_state.json)
  * - Ultra-strict A+ threshold (Score >= 85/100) to avoid low-quality alerts
  * - $50,000 max position notional at 10x leverage ($5,000 margin used)
  * - Dynamic chart-based TP1 (easy fill before 24h High/Low), TP2 & Swing SL
@@ -13,6 +14,7 @@ $BOT_TOKEN = getenv('BOT_TOKEN') ?: '';
 $CHAT_ID   = getenv('CHAT_ID') ?: '';
 $MIN_SCORE = 85; // Ultra-strict A+ threshold
 $OI_FILE   = __DIR__ . '/oi_state.json';
+$RISK_FILE = __DIR__ . '/risk_state.json';
 
 $WATCHLIST = [
     // Tier 1 & Core Majors
@@ -24,10 +26,10 @@ $WATCHLIST = [
     'STRK', 'TAO', 'kPEPE', 'ONDO', 'ZRO'
 ];
 
-$TARGET_NOTIONAL_USD = 50000;     // Max position value with leverage
-$LEVERAGE            = 10;        // 10x leverage -> ~$5,000 margin required
-$MIN_24H_VOL_USD     = 5_000_000; // Pre-filter: $5M 24h Volume
-$MIN_OI_USD          = 10_000_000;// Pre-filter: $10M Open Interest
+$TARGET_NOTIONAL_USD = 50000;      // Max position value with leverage
+$LEVERAGE            = 10;         // 10x leverage -> ~$5,000 margin required
+$MIN_24H_VOL_USD     = 5_000_000;  // Pre-filter: $5M 24h Volume
+$MIN_OI_USD          = 10_000_000; // Pre-filter: $10M Open Interest
 $MAX_SPREAD_PCT      = 0.08;
 
 function hlPost(array $payload): ?array {
@@ -302,7 +304,7 @@ function analyzeCoin(
         }
     }
 
-    // 6. Order Book Wall & Funding
+    // 6. Order Book Wall & Funding (neutral calm funding)
     if ($obRatio >= 0.58) {
         $longScore += 10; $factors[] = sprintf('🟢 Strong Bid Wall (%.0f%% bids)', $obRatio * 100);
     } elseif ($obRatio <= 0.42) {
@@ -347,10 +349,8 @@ function analyzeCoin(
     // Chart-Based Targets (TP1 = Easy/Nearest target, TP2 = 24h High/Low extension)
     if ($isLong) {
         $rawTp1 = $entry + max($atr15 * 1.5, $entry * 0.015);
-        // Cap TP1 slightly below 24h High so it fills cleanly without getting rejected
         $tp1    = ($high24h > $entry * 1.008) ? min($rawTp1, $high24h * 0.997) : $rawTp1;
         $tp2    = max($high24h, $entry * 1.032);
-        // SL below recent 3h swing low (clamped between 1.2% and 2.5%)
         $slDist = max($entry * 0.012, min($entry - $swingLo * 0.998, $entry * 0.025));
         $sl     = $entry - $slDist;
     } else {
@@ -407,8 +407,10 @@ $nowMs   = (int)(microtime(true) * 1000);
 $btcBias = getBtcBias($nowMs);
 echo "BTC 15m Bias: {$btcBias}\n";
 
-$prevOiState = file_exists($OI_FILE) ? (json_decode(file_get_contents($OI_FILE), true) ?: []) : [];
-$newOiState  = [];
+$prevOiState  = file_exists($OI_FILE) ? (json_decode(file_get_contents($OI_FILE), true) ?: []) : [];
+$newOiState   = [];
+$prevRisk     = file_exists($RISK_FILE) ? (json_decode(file_get_contents($RISK_FILE), true) ?: []) : [];
+$newRiskState = [];
 
 $metaAndCtx = hlPost(['type' => 'metaAndAssetCtxs']);
 if (!$metaAndCtx || !isset($metaAndCtx[0]['universe'], $metaAndCtx[1])) {
@@ -421,9 +423,43 @@ foreach ($metaAndCtx[0]['universe'] as $idx => $u) {
     $ctxMap[$u['name']] = $metaAndCtx[1][$idx] ?? [];
 }
 
+// ====== DELISTING & MAX-LEVERAGE CUT GUARD (Runs on all 29 coins) ======
+foreach ($metaAndCtx[0]['universe'] as $u) {
+    $name = $u['name'] ?? '';
+    if (!in_array($name, $WATCHLIST, true)) continue;
+
+    $isDelisted  = !empty($u['isDelisted']);
+    $maxLeverage = (int)($u['maxLeverage'] ?? 0);
+
+    $newRiskState[$name] = [
+        'maxLeverage' => $maxLeverage,
+        'isDelisted'  => $isDelisted,
+    ];
+
+    if ($isDelisted && empty($prevRisk[$name]['isDelisted'])) {
+        sendTelegram(
+            $BOT_TOKEN,
+            $CHAT_ID,
+            "🚨 <b>DELISTED ALERT: {$name}-USDC</b>\nHyperliquid flagged this perp as <b>isDelisted = true</b>.\nCheck your open positions and resting orders immediately!"
+        );
+    }
+
+    if (isset($prevRisk[$name]['maxLeverage']) && $maxLeverage < (int)$prevRisk[$name]['maxLeverage']) {
+        $oldLev = (int)$prevRisk[$name]['maxLeverage'];
+        sendTelegram(
+            $BOT_TOKEN,
+            $CHAT_ID,
+            "⚠️ <b>LEVERAGE CUT WARNING: {$name}-USDC</b>\nMax leverage dropped from <b>{$oldLev}x → {$maxLeverage}x</b>.\nHyperliquid often cuts leverage before a delisting vote—review any long-term position!"
+        );
+    }
+}
+file_put_contents($RISK_FILE, json_encode($newRiskState, JSON_PRETTY_PRINT));
+
+// ====== MAIN TECHNICAL SCAN LOOP ======
 $alertsSent = 0;
 foreach ($WATCHLIST as $coin) {
     if (!isset($ctxMap[$coin])) continue;
+    if (!empty($newRiskState[$coin]['isDelisted'])) continue;
 
     $ctx    = $ctxMap[$coin];
     $markPx = (float)($ctx['markPx'] ?? 0);
