@@ -1,36 +1,37 @@
 <?php
 /**
- * Hyperliquid Pro A+ Technical, OI Delta, RVOL & Delisting Guard Scanner v10
- * - 29-coin liquid watchlist (Tier 1 Core + Tier 2 $10M+ OI alts)
+ * Hyperliquid Pro A+ Technical, OI Delta, RVOL & Delisting Guard Scanner v11
+ * - 34-coin liquid watchlist (10x & 5x markets from live Hyperliquid rankings)
  * - Automatic isDelisted & Max-Leverage Cut early-warning alerts (risk_state.json)
- * - Ultra-strict A+ threshold (Score >= 85/100) to avoid low-quality alerts
+ * - Balanced A+ threshold (Score >= 75/100) for 1-3 quality setups/day
+ * - BTC 15m EMA separation guard (>= 0.12%) blocks sideways chop fakeouts
  * - $50,000 max position notional at 10x leverage ($5,000 margin used)
  * - Dynamic chart-based TP1 (easy fill before 24h High/Low), TP2 & Swing SL
- * - Wilder's smoothed RSI, closed 15m & 1h candles, BTC bias (exempts PAXG)
- * - Pre-filtered liquidity guard ($5M 24h Vol & $10M OI) before API calls
+ * - Wilder's smoothed RSI, closed 15m & 1h candles (exempts PAXG from BTC bias)
+ * - Tuned liquidity pre-filter ($800K Vol / $5M OI) so 10x majors aren't skipped
  */
 
 $BOT_TOKEN = getenv('BOT_TOKEN') ?: '';
 $CHAT_ID   = getenv('CHAT_ID') ?: '';
-$MIN_SCORE = 85; // Ultra-strict A+ threshold
+$MIN_SCORE = 75; // Balanced threshold for 1-3 clean setups/day
 $OI_FILE   = __DIR__ . '/oi_state.json';
 $RISK_FILE = __DIR__ . '/risk_state.json';
 
 $WATCHLIST = [
-    // Tier 1 & Core Majors
-    'BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'ZEC',
-    'SUI', 'AVAX', 'NEAR', 'ADA', 'BNB',
-    'LINK', 'AAVE', 'UNI', 'LTC', 'DOGE', 'TRX', 'PAXG',
-    // Tier 2 Liquid Hyperliquid Perps ($10M+ OI)
-    'LIT', 'VVV', 'ENA', 'XMR', 'PUMP', 'WLD',
-    'STRK', 'TAO', 'kPEPE', 'ONDO', 'ZRO'
+    // Tier 1: Core 10x+ Majors
+    'BTC', 'ETH', 'ZEC', 'SOL', 'HYPE', 'XRP', 'PUMP', 'NEAR', 'ENA',
+    'DOGE', 'AAVE', 'kPEPE', 'WLD', 'ADA', 'BNB', 'UNI', 'LINK',
+    // Tier 2: Liquid 10x / 5x Mid-Caps
+    'ONDO', 'SUI', 'LTC', 'AVAX', 'JUP', 'ARB', 'CRV', 'XMR', 'LIT',
+    'STRK', 'TAO', 'MON', 'INJ', 'TRUMP', 'ZRO', 'TRX', 'PAXG'
 ];
 
-$TARGET_NOTIONAL_USD = 50000;      // Max position value with leverage
-$LEVERAGE            = 10;         // 10x leverage -> ~$5,000 margin required
-$MIN_24H_VOL_USD     = 5_000_000;  // Pre-filter: $5M 24h Volume
-$MIN_OI_USD          = 10_000_000; // Pre-filter: $10M Open Interest
+$TARGET_NOTIONAL_USD = 50000;     // Max position value with leverage
+$LEVERAGE            = 10;        // 10x leverage -> ~$5,000 margin required
+$MIN_24H_VOL_USD     = 800_000;   // $800K ($8L) — keeps BNB, UNI, LINK, SUI, LTC, ZRO
+$MIN_OI_USD          = 5_000_000; // $5M ($50L) — blocks thin micro-caps
 $MAX_SPREAD_PCT      = 0.08;
+$RVOL_THRESHOLD      = 1.05;      // 1.05x avg 15m volume
 
 function hlPost(array $payload): ?array {
     $ch = curl_init('https://api.hyperliquid.xyz/info');
@@ -166,6 +167,11 @@ function getBtcBias(int $nowMs): string {
     $ema20  = lastVal(calcEMA($closes, 20));
     $ema50  = lastVal(calcEMA($closes, 50));
     $last   = lastVal($closes);
+
+    // Chop Guard: require >= 0.12% EMA20/EMA50 separation before calling trend
+    $emaGapPct = $ema50 > 0 ? (abs($ema20 - $ema50) / $ema50) * 100 : 0.0;
+    if ($emaGapPct < 0.12) return 'MIXED';
+
     if ($last > $ema20 && $ema20 > $ema50) return 'BULLISH';
     if ($last < $ema20 && $ema20 < $ema50) return 'BEARISH';
     return 'MIXED';
@@ -178,6 +184,7 @@ function analyzeCoin(
     int $leverage,
     string $btcBias,
     int $minScore,
+    float $rvolThreshold,
     int $nowMs,
     ?float $prevOiUsd
 ): ?array {
@@ -275,29 +282,29 @@ function analyzeCoin(
     }
 
     // 3. Momentum (Wilder's RSI + MACD)
-    if ($rsi15 >= 40 && $rsi15 <= 64 && $macdHist > 0) {
+    if ($rsi15 >= 40 && $rsi15 <= 65 && $macdHist > 0) {
         $longScore += 15; $factors[] = sprintf('✅ Bullish Momentum (RSI %.1f, MACD+)', $rsi15);
-    } elseif ($rsi15 >= 36 && $rsi15 <= 60 && $macdHist < 0) {
+    } elseif ($rsi15 >= 35 && $rsi15 <= 60 && $macdHist < 0) {
         $shortScore += 15; $factors[] = sprintf('🔴 Bearish Momentum (RSI %.1f, MACD-)', $rsi15);
     } else {
         $factors[] = sprintf('⚪ Neutral RSI (15m: %.1f | 1h: %.1f)', $rsi15, $rsi1h);
     }
 
-    // 4. Relative Volume (RVOL >= 1.25x for strict confirmation)
-    if ($rvol >= 1.25) {
+    // 4. Relative Volume (RVOL >= 1.05x)
+    if ($rvol >= $rvolThreshold) {
         if ($isGreen) $longScore += 15; else $shortScore += 15;
-        $factors[] = sprintf('🔥 Strong Volume Surge (%.2fx avg 15m vol)', $rvol);
+        $factors[] = sprintf('🔥 Volume Confirmation (%.2fx avg 15m vol)', $rvol);
     } else {
         $factors[] = sprintf('⚪ Low/Avg 15m Volume (%.2fx)', $rvol);
     }
 
     // 5. Open Interest Delta
     if ($oiDeltaPct !== null) {
-        if ($oiDeltaPct >= 0.5 && $isGreen) {
+        if ($oiDeltaPct >= 0.4 && $isGreen) {
             $longScore += 10; $factors[] = sprintf('📈 Fresh Longs (OI %+.2f%%)', $oiDeltaPct);
-        } elseif ($oiDeltaPct >= 0.5 && !$isGreen) {
+        } elseif ($oiDeltaPct >= 0.4 && !$isGreen) {
             $shortScore += 10; $factors[] = sprintf('📉 Fresh Shorts (OI %+.2f%%)', $oiDeltaPct);
-        } elseif ($oiDeltaPct <= -0.5) {
+        } elseif ($oiDeltaPct <= -0.4) {
             $factors[] = sprintf('⚠️ Covering/Flush (OI %+.2f%%)', $oiDeltaPct);
         } else {
             $factors[] = sprintf('ℹ️ Flat OI (%+.2f%%)', $oiDeltaPct);
@@ -305,9 +312,9 @@ function analyzeCoin(
     }
 
     // 6. Order Book Wall & Funding (neutral calm funding)
-    if ($obRatio >= 0.58) {
+    if ($obRatio >= 0.56) {
         $longScore += 10; $factors[] = sprintf('🟢 Strong Bid Wall (%.0f%% bids)', $obRatio * 100);
-    } elseif ($obRatio <= 0.42) {
+    } elseif ($obRatio <= 0.44) {
         $shortScore += 10; $factors[] = sprintf('🔴 Strong Ask Wall (%.0f%% asks)', (1 - $obRatio) * 100);
     }
 
@@ -319,19 +326,19 @@ function analyzeCoin(
         $factors[] = sprintf('ℹ️ Calm Funding (%.4f%%/hr)', $funding);
     }
 
-    // Strict A+ Confirmation Gate
+    // Confirmation Gate
     $btcOkLong  = ($coin === 'PAXG') || ($btcBias === 'BULLISH');
     $btcOkShort = ($coin === 'PAXG') || ($btcBias === 'BEARISH');
 
-    $canLong  = ($lastClose > $ema20_15 && $isGreen && $btcOkLong && $macdHist > 0 && $rsi15 <= 64 && $rvol >= 1.25 && !$nearHigh);
-    $canShort = ($lastClose < $ema20_15 && !$isGreen && $btcOkShort && $macdHist < 0 && $rsi15 >= 36 && $rvol >= 1.25 && !$nearLow);
+    $canLong  = ($lastClose > $ema20_15 && $isGreen && $btcOkLong && $macdHist > 0 && $rsi15 <= 65 && $rvol >= $rvolThreshold && !$nearHigh);
+    $canShort = ($lastClose < $ema20_15 && !$isGreen && $btcOkShort && $macdHist < 0 && $rsi15 >= 35 && $rvol >= $rvolThreshold && !$nearLow);
 
     $signal = 'WAIT';
     $score  = max($longScore, $shortScore);
-    if ($canLong && $longScore >= $shortScore + 25 && $longScore >= $minScore) {
-        $signal = 'A+ STRONG LONG';
-    } elseif ($canShort && $shortScore >= $longScore + 25 && $shortScore >= $minScore) {
-        $signal = 'A+ STRONG SHORT';
+    if ($canLong && $longScore >= $shortScore + 20 && $longScore >= $minScore) {
+        $signal = ($longScore >= 85) ? 'A+ STRONG LONG' : 'LONG SETUP';
+    } elseif ($canShort && $shortScore >= $longScore + 20 && $shortScore >= $minScore) {
+        $signal = ($shortScore >= 85) ? 'A+ STRONG SHORT' : 'SHORT SETUP';
     }
 
     $isLong = str_contains($signal, 'LONG');
@@ -423,7 +430,7 @@ foreach ($metaAndCtx[0]['universe'] as $idx => $u) {
     $ctxMap[$u['name']] = $metaAndCtx[1][$idx] ?? [];
 }
 
-// ====== DELISTING & MAX-LEVERAGE CUT GUARD (Runs on all 29 coins) ======
+// ====== DELISTING & MAX-LEVERAGE CUT GUARD (Runs on all 34 coins) ======
 foreach ($metaAndCtx[0]['universe'] as $u) {
     $name = $u['name'] ?? '';
     if (!in_array($name, $WATCHLIST, true)) continue;
@@ -466,14 +473,15 @@ foreach ($WATCHLIST as $coin) {
     $oiUsd  = (float)($ctx['openInterest'] ?? 0) * $markPx;
     $dayVol = (float)($ctx['dayNtlVlm'] ?? 0);
 
-    // Pre-filter liquidity before calling candle APIs
-    if ($dayVol < $MIN_24H_VOL_USD || $oiUsd < $MIN_OI_USD) {
+    // Pre-filter liquidity before calling candle APIs (exempt PAXG gold from 24h vol floor)
+    $volTooLow = ($coin !== 'PAXG') && ($dayVol < $MIN_24H_VOL_USD);
+    if ($volTooLow || $oiUsd < $MIN_OI_USD) {
         echo "{$coin}: SKIPPED (Vol: \$" . number_format($dayVol / 1e6, 2) . "M | OI: \$" . number_format($oiUsd / 1e6, 2) . "M)\n";
         continue;
     }
 
     $prevOi   = isset($prevOiState[$coin]) ? (float)$prevOiState[$coin] : null;
-    $analysis = analyzeCoin($coin, $ctx, $TARGET_NOTIONAL_USD, $LEVERAGE, $btcBias, $MIN_SCORE, $nowMs, $prevOi);
+    $analysis = analyzeCoin($coin, $ctx, $TARGET_NOTIONAL_USD, $LEVERAGE, $btcBias, $MIN_SCORE, $RVOL_THRESHOLD, $nowMs, $prevOi);
     if (!$analysis) continue;
 
     $newOiState[$coin] = $analysis['oiUsd'];
@@ -497,5 +505,5 @@ file_put_contents($OI_FILE, json_encode($newOiState, JSON_PRETTY_PRINT));
 
 echo "Scan complete. Alerts sent: {$alertsSent}\n";
 if ($alertsSent === 0) {
-    sendTelegram($BOT_TOKEN, $CHAT_ID, "ℹ️ <b>Scan Complete</b>\nBTC 15m: <b>{$btcBias}</b>\nNo A+ setups hit Score ≥ {$MIN_SCORE} right now.");
+    sendTelegram($BOT_TOKEN, $CHAT_ID, "ℹ️ <b>Scan Complete</b>\nBTC 15m: <b>{$btcBias}</b>\nNo clean setups hit Score ≥ {$MIN_SCORE} right now.");
 }
