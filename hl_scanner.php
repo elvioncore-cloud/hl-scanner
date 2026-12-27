@@ -1,8 +1,9 @@
 <?php
 /**
- * Hyperliquid Quick Scalp Scanner v13 ($500 Target on $50,000 Notional)
- * - Built for EARLY pullback/reclaim entries — NOT late breakout chasing
- * - Sweet-spot RVOL (1.0x to 2.2x): blocks exhausted 3x-4x spike candles
+ * Hyperliquid Quick Scalp Scanner v14 ($500 Target on $50,000 Notional)
+ * - Early pullback/reclaim entries near 15m EMA20 (no late breakout chasing)
+ * - Sweet-spot RVOL (1.30x to 2.20x): skips flat chop & late spike candles
+ * - 1-Alert-Per-Scan cap: sends ONLY the single strongest RVOL setup per run
  * - Intraday Extension Guard: blocks LONG if already up >= +4.0% in 24h
  * - Exact Scalp Math: TP +1.05% (~+$500 net) | Tight SL -0.70% (~-$350)
  * - Keeps 34-coin safe 10x/5x watchlist & risk_state.json delisting guard
@@ -26,11 +27,11 @@ $MIN_24H_VOL_USD     = 800_000;
 $MIN_OI_USD          = 5_000_000;
 $MAX_SPREAD_PCT      = 0.08;
 
-// Anti-chase scalp parameters
-$MAX_24H_PUMP_LONG   = 4.0;   // Skip longs already up >= +4% today (blocks late TAO calls)
-$MAX_EMA_DIST_PCT    = 0.35;  // Must be within 0.35% of 15m EMA20 (pullback entry!)
-$MIN_RVOL            = 0.90;
-$MAX_RVOL            = 2.20;  // Block late exhaustion spikes (>2.2x)
+// Anti-chase & anti-chop scalp parameters
+$MAX_24H_PUMP_LONG   = 4.0;   // Skip longs already up >= +4% today
+$MAX_EMA_DIST_PCT    = 0.35;  // Must be within 0.35% of 15m EMA20 (pullback entry)
+$MIN_RVOL            = 1.30;  // Skip dead chop (e.g., LINK 1.02x)
+$MAX_RVOL            = 2.20;  // Skip exhausted spike candles (>2.2x)
 $TP_PCT              = 1.05;  // ~$500 net profit on $50K notional
 $SL_PCT              = 0.70;  // ~$350 max loss on $50K notional
 
@@ -121,8 +122,8 @@ function getBtcBias(int $nowMs): string {
 }
 
 // ====== RUN ======
-$nowMs   = (int)(microtime(true) * 1000);
-$btcBias = getBtcBias($nowMs);
+$nowMs    = (int)(microtime(true) * 1000);
+$btcBias  = getBtcBias($nowMs);
 $prevRisk = file_exists($RISK_FILE) ? (json_decode(file_get_contents($RISK_FILE), true) ?: []) : [];
 $newRisk  = [];
 
@@ -146,7 +147,7 @@ foreach ($metaAndCtx[0]['universe'] as $idx => $u) {
 }
 file_put_contents($RISK_FILE, json_encode($newRisk, JSON_PRETTY_PRINT));
 
-$alerts = 0;
+$bestSetup = null;
 foreach ($WATCHLIST as $coin) {
     if (!isset($ctxMap[$coin]) || !empty($newRisk[$coin]['isDelisted'])) continue;
     $ctx    = $ctxMap[$coin];
@@ -188,7 +189,7 @@ foreach ($WATCHLIST as $coin) {
     $spreadPct = $bestBid > 0 ? (($bestAsk - $bestBid) / $bestBid) * 100 : 0.0;
     if ($spreadPct > $MAX_SPREAD_PCT) continue;
 
-    // Pullback LONG: uptrend (EMA20 > EMA50), near EMA20, NOT already pumped >= +4%, early 5m green, sweet-spot RVOL
+    // Pullback LONG
     $isPullbackLong = (
         ($coin === 'PAXG' || $btcBias === 'BULLISH')
         && $ema20_15 > $ema50_15
@@ -199,7 +200,7 @@ foreach ($WATCHLIST as $coin) {
         && $green5m
     );
 
-    // Pullback SHORT: downtrend (EMA20 < EMA50), near EMA20, NOT already dumped <= -4%, early 5m red, sweet-spot RVOL
+    // Pullback SHORT
     $isPullbackShort = (
         ($coin === 'PAXG' || $btcBias === 'BEARISH')
         && $ema20_15 < $ema50_15
@@ -210,7 +211,10 @@ foreach ($WATCHLIST as $coin) {
         && $red5m
     );
 
-    if (!$isPullbackLong && !$isPullbackShort) continue;
+    if (!$isPullbackLong && !$isPullbackShort) {
+        usleep(150000);
+        continue;
+    }
 
     $side  = $isPullbackLong ? 'LONG' : 'SHORT';
     $emoji = $isPullbackLong ? '🟢' : '🔴';
@@ -219,7 +223,7 @@ foreach ($WATCHLIST as $coin) {
     $tp    = $isPullbackLong ? $entry * (1 + $TP_PCT / 100) : $entry * (1 - $TP_PCT / 100);
     $sl    = $isPullbackLong ? $entry * (1 - $SL_PCT / 100) : $entry * (1 + $SL_PCT / 100);
 
-    $msg  = "{$emoji} <b>{$coin}-USDC — EARLY SCALP {$side}</b>\n";
+    $msg  = "{$emoji} <b>{$coin}-USDC — BEST SCALP {$side}</b>\n";
     $msg .= "BTC 15m: <b>{$btcBias}</b> | 24h Move: <b>" . sprintf('%+.2f%%', $chg24h) . "</b>\n\n";
     $msg .= "• Entry (ALO): <code>$" . fmtPrice($entry) . "</code> | Qty: <b>{$qty}</b>\n";
     $msg .= "• <b>TP (+{$TP_PCT}% ≈ +\$500):</b> <code>$" . fmtPrice($tp) . "</code>\n";
@@ -228,11 +232,15 @@ foreach ($WATCHLIST as $coin) {
     $msg .= "• RSI 15m: <b>" . sprintf('%.1f', $rsi15) . "</b> | RVOL: <b>" . sprintf('%.2fx', $rvol) . "</b>\n";
     $msg .= "• 5m Trigger: <b>" . ($isPullbackLong ? 'Green Reclaim' : 'Red Reject') . "</b>";
 
-    sendTelegram($BOT_TOKEN, $CHAT_ID, $msg);
-    $alerts++;
-    usleep(200000);
+    // Keep only the single highest-RVOL setup across the entire scan
+    if (!$bestSetup || $rvol > $bestSetup['rvol']) {
+        $bestSetup = ['coin' => $coin, 'rvol' => $rvol, 'msg' => $msg];
+    }
+    usleep(150000);
 }
 
-if ($alerts === 0) {
-    sendTelegram($BOT_TOKEN, $CHAT_ID, "ℹ️ <b>Scalp Scan (v13)</b>\nBTC 15m: <b>{$btcBias}</b>\nNo clean pullback entries near EMA20 right now.");
+if ($bestSetup) {
+    sendTelegram($BOT_TOKEN, $CHAT_ID, $bestSetup['msg']);
+} else {
+    sendTelegram($BOT_TOKEN, $CHAT_ID, "ℹ️ <b>Scalp Scan (v14)</b>\nBTC 15m: <b>{$btcBias}</b>\nNo clean high-RVOL pullback entries right now.");
 }
