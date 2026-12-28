@@ -1,13 +1,12 @@
 <?php
 /**
- * Hyperliquid Two-Way Early Momentum Scanner v18 (LONG & SHORT)
- * - NEW: BTC Weekly (1w) & Daily (1d) closed-candle regime filter for alts
- * - Two-way: catches early 5m bull ignition AND bear breakdowns
- * - Estimated Isolated 10x Liquidation Price + 15m ATR Noise Warning
- * - Funding-rate squeeze guard & OI Delta tracking (Fresh Money vs Covering)
- * - Exact $500 Scalp Math: $50K notional (10x / $5K margin), TP +1.05%, SL -0.70%
- * - 34-coin safe watchlist ($3.5M OI floor so ARB is scanned) + risk_state.json
- * - 1-Alert-Per-Scan cap: sends ONLY the single strongest scored setup per run
+ * Hyperliquid Two-Way Early Momentum Scanner v19 (Strict Odds Edition)
+ * - NEW: Blocks alt LONGs when BTC is down >= -1.5% (24h) & alt SHORTs when BTC is up >= +1.5%
+ * - NEW: Hard-skips any coin where 15m ATR% > SL% (no more wick-out alerts like LIT)
+ * - NEW: Same-direction 24h filter (no red-coin longs or green-coin shorts)
+ * - Keeps BTC Weekly (1w) & Daily (1d) closed-candle filter, Est. Liq Price,
+ *   Funding guard, OI Delta, 34-coin watchlist ($3.5M OI floor), & risk_state.json
+ * - Exact $500 Scalp Math: $50K notional (10x Isolated / $5K margin), TP +1.05%, SL -0.70%
  */
 
 $BOT_TOKEN = getenv('BOT_TOKEN') ?: '';
@@ -25,16 +24,18 @@ $WATCHLIST = [
 $TARGET_NOTIONAL_USD = 50000;
 $LEVERAGE            = 10;
 $MIN_24H_VOL_USD     = 800_000;
-$MIN_OI_USD          = 3_500_000; // $3.5M floor so ARB-USDC is scanned
+$MIN_OI_USD          = 3_500_000;
 $MAX_SPREAD_PCT      = 0.08;
 
-// Two-Way Early Momentum Parameters
+// Strict Odds Parameters
 $MAX_24H_MOVE_PCT    = 6.5;    // Skip already-exhausted moves (> ±6.5% today)
+$BTC_RED_BLOCK_PCT   = -1.5;   // Block alt LONGs if BTC 24h <= -1.5%
+$BTC_GREEN_BLOCK_PCT = 1.5;    // Block alt SHORTs if BTC 24h >= +1.5%
 $MIN_5M_CANDLE_PCT   = 0.25;   // Minimum body push on last closed 5m candle
 $MIN_5M_RVOL         = 1.50;   // Fresh volume stepping in on 5m
 $MIN_BOOK_RATIO      = 0.54;   // >= 54% Bids for LONG, >= 54% Asks for SHORT
-$MAX_FUNDING_LONG    = 0.005;  // %/hr — skip overly crowded longs (squeeze risk)
-$MIN_FUNDING_SHORT   = -0.005; // %/hr — skip overly crowded shorts (squeeze risk)
+$MAX_FUNDING_LONG    = 0.005;  // %/hr
+$MIN_FUNDING_SHORT   = -0.005; // %/hr
 $TP_PCT              = 1.05;   // ~$500 net profit on $50K notional
 $SL_PCT              = 0.70;   // ~$350 max loss on $50K notional
 
@@ -141,21 +142,15 @@ function getBtcRegime(int $nowMs): string {
 function getBtcCloseBias(string $interval, int $lookbackDays, int $nowMs): string {
     $c = hlPost([
         'type' => 'candleSnapshot',
-        'req'  => [
-            'coin'      => 'BTC',
-            'interval'  => $interval,
-            'startTime' => $nowMs - $lookbackDays * 86400 * 1000,
-            'endTime'   => $nowMs
-        ]
+        'req'  => ['coin' => 'BTC', 'interval' => $interval, 'startTime' => $nowMs - $lookbackDays * 86400 * 1000, 'endTime' => $nowMs]
     ]);
     if (!$c || count($c) < 3) return 'NEUTRAL';
-    $closed = array_slice($c, 0, -1); // strictly closed candle
+    $closed = array_slice($c, 0, -1);
     $last   = $closed[count($closed) - 1];
     $closes = array_map(fn($x) => (float)$x['c'], $closed);
     $close  = (float)$last['c'];
     $open   = (float)$last['o'];
     $ema20  = lastVal(calcEMA($closes, min(20, count($closes))));
-
     if ($close > $open && $close >= $ema20) return 'BULLISH';
     if ($close < $open && $close <= $ema20) return 'BEARISH';
     return 'MIXED';
@@ -164,8 +159,8 @@ function getBtcCloseBias(string $interval, int $lookbackDays, int $nowMs): strin
 // ====== SINGLE SCAN RUN ======
 $nowMs       = (int)(microtime(true) * 1000);
 $btcRegime   = getBtcRegime($nowMs);
-$btcDaily    = getBtcCloseBias('1d', 45, $nowMs);   // Last closed Daily (5:30 AM IST)
-$btcWeekly   = getBtcCloseBias('1w', 180, $nowMs);  // Last closed Weekly (Mon 5:30 AM IST)
+$btcDaily    = getBtcCloseBias('1d', 45, $nowMs);
+$btcWeekly   = getBtcCloseBias('1w', 180, $nowMs);
 
 $prevOiState = file_exists($OI_FILE) ? (json_decode(file_get_contents($OI_FILE), true) ?: []) : [];
 $newOiState  = [];
@@ -192,9 +187,14 @@ foreach ($metaAndCtx[0]['universe'] as $idx => $u) {
 }
 file_put_contents($RISK_FILE, json_encode($newRisk, JSON_PRETTY_PRINT));
 
-// Higher-timeframe hard blocks for altcoins (PAXG & BTC exempt)
-$blockAltLong  = ($btcWeekly === 'BEARISH' && $btcDaily === 'BEARISH');
-$blockAltShort = ($btcWeekly === 'BULLISH' && $btcDaily === 'BULLISH');
+// Live BTC 24h change
+$btcMark   = (float)($ctxMap['BTC']['markPx'] ?? 0);
+$btcPrev   = (float)($ctxMap['BTC']['prevDayPx'] ?? $btcMark);
+$btcChg24h = $btcPrev > 0 ? (($btcMark - $btcPrev) / $btcPrev) * 100 : 0.0;
+
+// Hard blocks for altcoins
+$blockAltLong  = ($btcWeekly === 'BEARISH' && $btcDaily === 'BEARISH') || ($btcChg24h <= $BTC_RED_BLOCK_PCT);
+$blockAltShort = ($btcWeekly === 'BULLISH' && $btcDaily === 'BULLISH') || ($btcChg24h >= $BTC_GREEN_BLOCK_PCT);
 
 $bestSetup = null;
 foreach ($WATCHLIST as $coin) {
@@ -204,7 +204,7 @@ foreach ($WATCHLIST as $coin) {
     $prevPx  = (float)($ctx['prevDayPx'] ?? $markPx);
     $oiUsd   = (float)($ctx['openInterest'] ?? 0) * $markPx;
     $dayVol  = (float)($ctx['dayNtlVlm'] ?? 0);
-    $funding = (float)($ctx['funding'] ?? 0) * 100; // % per hour
+    $funding = (float)($ctx['funding'] ?? 0) * 100;
     $chg24h  = $prevPx > 0 ? (($markPx - $prevPx) / $prevPx) * 100 : 0.0;
 
     if ((($coin !== 'PAXG') && $dayVol < $MIN_24H_VOL_USD) || $oiUsd < $MIN_OI_USD) continue;
@@ -230,7 +230,7 @@ foreach ($WATCHLIST as $coin) {
     $avgV5  = count($vols5) ? array_sum($vols5) / count($vols5) : 0.0;
     $rvol5m = $avgV5 > 0 ? $v5 / $avgV5 : 1.0;
 
-    // 15m trend, RSI & ATR Volatility check
+    // 15m trend, RSI & HARD ATR Noise Block
     $closed15 = array_slice($c15, 0, -1);
     $closes15 = array_map(fn($x) => (float)$x['c'], $closed15);
     $ema20_15 = lastVal(calcEMA($closes15, 20));
@@ -238,6 +238,12 @@ foreach ($WATCHLIST as $coin) {
     $last15   = lastVal($closes15);
     $atr15    = calcATR($closed15, 14);
     $atrPct   = $last15 > 0 ? ($atr15 / $last15) * 100 : 0.0;
+
+    // Hard skip if normal 15m volatility is wider than our SL
+    if ($atrPct > $SL_PCT) {
+        usleep(120000);
+        continue;
+    }
 
     // Order book depth
     $bids = array_slice($book['levels'][0] ?? [], 0, 10);
@@ -259,9 +265,10 @@ foreach ($WATCHLIST as $coin) {
 
     $exemptHtf = ($coin === 'PAXG' || $coin === 'BTC');
 
-    // LONG Early Ignition
+    // LONG Early Ignition (must be flat/green on 24h)
     $isBull = (
         ($exemptHtf || ($btcRegime === 'BULLISH' && !$blockAltLong))
+        && $chg24h >= -0.5
         && $pct5m >= $MIN_5M_CANDLE_PCT
         && $closePos >= 0.70
         && $rvol5m >= $MIN_5M_RVOL
@@ -271,9 +278,10 @@ foreach ($WATCHLIST as $coin) {
         && $funding <= $MAX_FUNDING_LONG
     );
 
-    // SHORT Early Breakdown
+    // SHORT Early Breakdown (must be flat/red on 24h)
     $isBear = (
         ($exemptHtf || ($btcRegime === 'BEARISH' && !$blockAltShort))
+        && $chg24h <= 0.5
         && $pct5m <= -$MIN_5M_CANDLE_PCT
         && $closePos <= 0.30
         && $rvol5m >= $MIN_5M_RVOL
@@ -293,28 +301,16 @@ foreach ($WATCHLIST as $coin) {
     $bookSide = $isBull ? ('Bids ' . sprintf('%.0f%%', $bidRatio * 100)) : ('Asks ' . sprintf('%.0f%%', $askRatio * 100));
     $score    = ($rvol5m * 20) + (($isBull ? $bidRatio : $askRatio) * 30) + ($oiDeltaPct * 10);
 
-    // Bonus/penalty note for BTC 1W/1D alignment
-    $htfNote = "BTC 1W: <b>{$btcWeekly}</b> | 1D: <b>{$btcDaily}</b>";
-    if ($isBull && $btcWeekly === 'BEARISH') $htfNote .= " (⚠️ Counter-Weekly — size cautiously)";
-    if ($isBear && $btcWeekly === 'BULLISH') $htfNote .= " (⚠️ Counter-Weekly — size cautiously)";
-
     $entry = $isBull ? $bestBid : $bestAsk;
     $qty   = ($entry >= 1000) ? round($TARGET_NOTIONAL_USD / $entry, 4) : (($entry >= 10) ? round($TARGET_NOTIONAL_USD / $entry, 2) : floor($TARGET_NOTIONAL_USD / $entry));
     $tp    = $isBull ? $entry * (1 + $TP_PCT / 100) : $entry * (1 - $TP_PCT / 100);
     $sl    = $isBull ? $entry * (1 - $SL_PCT / 100) : $entry * (1 + $SL_PCT / 100);
-
-    // Estimated Isolated Liquidation Price (~9.5% buffer for 10x after maint. margin)
     $liqDistPct = (100 / $LEVERAGE) - 0.5;
     $liqPx      = $isBull ? $entry * (1 - $liqDistPct / 100) : $entry * (1 + $liqDistPct / 100);
 
-    // 15m ATR Noise Warning
-    $atrNote = ($atrPct > $SL_PCT)
-        ? "⚠️ <b>High Volatility:</b> 15m ATR (" . sprintf('%.2f%%', $atrPct) . ") &gt; SL ({$SL_PCT}%) — risk of wick-out"
-        : "✅ Normal Volatility (15m ATR: " . sprintf('%.2f%%', $atrPct) . ")";
-
-    $msg  = "{$emoji} <b>{$coin}-USDC — EARLY {$side} MOMENTUM</b>\n";
-    $msg .= "BTC 15m: <b>{$btcRegime}</b> | 24h: <b>" . sprintf('%+.2f%%', $chg24h) . "</b>\n";
-    $msg .= "{$htfNote}\n\n";
+    $msg  = "{$emoji} <b>{$coin}-USDC — HIGH-ODDS {$side}</b>\n";
+    $msg .= "BTC: <b>{$btcRegime}</b> (" . sprintf('%+.2f%%', $btcChg24h) . " 24h) | 1W: <b>{$btcWeekly}</b> | 1D: <b>{$btcDaily}</b>\n";
+    $msg .= "Coin 24h: <b>" . sprintf('%+.2f%%', $chg24h) . "</b>\n\n";
     $msg .= "• Entry (ALO, Isolated {$LEVERAGE}x): <code>$" . fmtPrice($entry) . "</code>\n";
     $msg .= "• Qty: <b>{$qty}</b> (Max \$50K / ~\$5K Margin)\n";
     $msg .= "• <b>TP (+{$TP_PCT}% ≈ +\$500):</b> <code>$" . fmtPrice($tp) . "</code>\n";
@@ -323,7 +319,7 @@ foreach ($WATCHLIST as $coin) {
     $msg .= "• 5m Push: <b>" . sprintf('%+.2f%%', $pct5m) . "</b> | RVOL: <b>" . sprintf('%.2fx', $rvol5m) . "</b>\n";
     $msg .= "• Book: <b>{$bookSide}</b> | OI: <b>" . sprintf('%+.2f%%', $oiDeltaPct) . "</b> ({$oiNote})\n";
     $msg .= "• Funding: <b>" . sprintf('%+.4f%%/hr', $funding) . "</b> | RSI 15m: <b>" . sprintf('%.1f', $rsi15) . "</b>\n";
-    $msg .= "• {$atrNote}";
+    $msg .= "• ✅ Clean Volatility (15m ATR: " . sprintf('%.2f%%', $atrPct) . ")";
 
     if (!$bestSetup || $score > $bestSetup['score']) {
         $bestSetup = ['coin' => $coin, 'score' => $score, 'msg' => $msg];
@@ -336,5 +332,6 @@ file_put_contents($OI_FILE, json_encode($newOiState, JSON_PRETTY_PRINT));
 if ($bestSetup) {
     sendTelegram($BOT_TOKEN, $CHAT_ID, $bestSetup['msg']);
 } else {
-    sendTelegram($BOT_TOKEN, $CHAT_ID, "ℹ️ <b>Two-Way Scan (v18)</b>\nBTC 15m: <b>{$btcRegime}</b> | 1W: <b>{$btcWeekly}</b> | 1D: <b>{$btcDaily}</b>\nNo clean early LONG or SHORT ignition right now.");
+    $status = $blockAltLong ? 'ALT LONGs BLOCKED (BTC Red)' : ($blockAltShort ? 'ALT SHORTs BLOCKED (BTC Green)' : 'Waiting for clean ignition');
+    sendTelegram($BOT_TOKEN, $CHAT_ID, "ℹ️ <b>Strict Scan (v19)</b>\nBTC: <b>{$btcRegime}</b> (" . sprintf('%+.2f%%', $btcChg24h) . " 24h) | 1W: <b>{$btcWeekly}</b> | 1D: <b>{$btcDaily}</b>\nStatus: {$status}");
 }
